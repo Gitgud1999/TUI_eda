@@ -1,0 +1,20 @@
+# Rust build output
+/target
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+plotter/.venv/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Sample data: uncomment to keep data files off GitHub
+# data/
+
+# Real 3S-era logs: never publish
+data/Temperature*.csv

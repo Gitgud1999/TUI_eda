@@ -1,8 +1,8 @@
 //! App state, key handling and drawing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use polars::prelude::DataFrame;
+use polars::prelude::{DataFrame, DataType};
 use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent},
@@ -12,11 +12,14 @@ use ratatui::{
     widgets::{Block, Row, Table, TableState},
 };
 
-use crate::data;
-use crate::plot::{self, PlotKind, PlotRequest, RunningPlot};
+use crate::browser::{Action, Browser};
+use crate::data::{self, Loaded};
+use crate::plot::{PlotKind, PlotRequest, Plotter};
 
 /// How wide each table column is, in terminal cells.
 const COL_WIDTH: u16 = 16;
+/// Used when there are date + time columns: fits "2024-02-12 01:00:03".
+const DATETIME_COL_WIDTH: u16 = 19;
 
 pub struct App {
     pub path: PathBuf,
@@ -30,46 +33,111 @@ pub struct App {
     /// How many rows / columns fit on screen; updated every time we draw.
     visible_rows: usize,
     visible_cols: usize,
+    col_width: u16,
     // --- plot choices ---
     x_col: Option<usize>,
     y_cols: Vec<usize>,
     plot_kind: PlotKind,
-    /// Python plot windows that are still open.
-    plots: Vec<RunningPlot>,
-    plots_started: usize,
+    plotter: Plotter,
+    /// The file browser, while it is open.
+    browser: Option<Browser>,
     /// One-line message shown above the key help.
     status: String,
     pub quit: bool,
 }
 
 impl App {
-    pub fn new(path: PathBuf, df: DataFrame) -> Self {
+    /// An app without data yet; follow up with `show` or `open_browser`.
+    pub fn new() -> Self {
         App {
-            path,
-            df,
+            path: PathBuf::new(),
+            df: DataFrame::empty(),
             selected_row: 0,
             selected_col: 0,
             row_offset: 0,
             col_offset: 0,
             visible_rows: 1,
             visible_cols: 1,
+            col_width: COL_WIDTH,
             x_col: None,
             y_cols: Vec::new(),
             plot_kind: PlotKind::Line,
-            plots: Vec::new(),
-            plots_started: 0,
-            status: String::from("x: set X column · y: add/remove Y column · t: plot type · p: plot"),
+            plotter: Plotter::default(),
+            browser: None,
+            status: String::new(),
             quit: false,
         }
     }
 
+    /// Show a freshly loaded file, starting from the top with nothing selected.
+    pub fn show(&mut self, path: PathBuf, loaded: Loaded) {
+        self.path = path;
+        self.df = loaded.df;
+        let has_datetime = self.df.columns().iter().any(|c| matches!(c.dtype(), DataType::Datetime(..)));
+        self.col_width = if has_datetime { DATETIME_COL_WIDTH } else { COL_WIDTH };
+        self.selected_row = 0;
+        self.selected_col = 0;
+        self.row_offset = 0;
+        self.col_offset = 0;
+        self.x_col = None;
+        self.y_cols.clear();
+        self.browser = None;
+        self.status = loaded.note.unwrap_or_else(|| {
+            String::from("x: set X column · y: add/remove Y column · t: plot type · p: plot")
+        });
+    }
+
+    pub fn open_browser(&mut self, dir: &Path) {
+        match Browser::new(dir) {
+            Ok(browser) => {
+                self.browser = Some(browser);
+                self.status = String::from("choose a CSV or Excel file");
+            }
+            Err(e) => self.status = format!("cannot open folder: {e}"),
+        }
+    }
+
+    fn on_browser_action(&mut self, action: Action) {
+        match action {
+            Action::None => {}
+            Action::Error(e) => self.status = format!("cannot open folder: {e}"),
+            Action::Open(path) => match data::load(&path, None) {
+                Ok(loaded) => self.show(path, loaded),
+                Err(e) => self.status = format!("could not load {}: {e}", path.display()),
+            },
+            Action::Close => {
+                self.browser = None;
+                self.status.clear();
+                // Nothing behind the browser to go back to.
+                self.quit = self.df.width() == 0;
+            }
+        }
+    }
+
     pub fn on_key(&mut self, key: KeyEvent) {
+        if let Some(browser) = &mut self.browser {
+            let action = browser.on_key(key.code);
+            self.on_browser_action(action);
+            return;
+        }
+        // A file without columns: only these keys make sense.
+        if self.df.width() == 0 && !matches!(key.code, KeyCode::Char('q' | 'o') | KeyCode::Esc) {
+            return;
+        }
         let last_row = self.df.height().saturating_sub(1);
         let last_col = self.df.width().saturating_sub(1);
         let page = self.visible_rows.max(1);
 
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Char('o') => {
+                // Start in the folder of the current file.
+                let dir = match self.path.parent() {
+                    Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+                    _ => PathBuf::from("."),
+                };
+                self.open_browser(&dir);
+            }
             // moving around
             KeyCode::Down | KeyCode::Char('j') => self.selected_row = (self.selected_row + 1).min(last_row),
             KeyCode::Up | KeyCode::Char('k') => self.selected_row = self.selected_row.saturating_sub(1),
@@ -130,53 +198,23 @@ impl App {
             self.status = String::from("pick at least one Y column first (move to a column, press y)");
             return;
         }
-        // Change `self` *before* building `request`: the request borrows
-        // column names from `self`, and Rust won't let us modify `self`
-        // while that borrow is alive.
-        self.plots_started += 1;
-        let number = self.plots_started;
+        let names = self.df.get_column_names();
         let request = PlotRequest {
             kind: self.plot_kind,
-            x: self.x_col.map(|c| self.column_name(c)),
-            y: self.y_cols.iter().map(|&c| self.column_name(c)).collect(),
+            x: self.x_col.map(|c| names[c].as_str()),
+            y: self.y_cols.iter().map(|&c| names[c].as_str()).collect(),
             source_file: &self.path,
         };
-        let result = plot::launch(&self.df, &request, number);
-        // `request` is no longer used after this point, so the borrow ends
-        // and we're allowed to modify `self` again.
-        match result {
-            Ok(running) => {
-                self.status = format!("plot {number} opened ({})", self.plot_kind.name());
-                self.plots.push(running);
-            }
-            Err(e) => self.status = format!("plot failed: {e}"),
-        }
+        self.status = match self.plotter.send(&self.df, &request) {
+            Ok(number) => format!("plot {number}: drawing ({})...", self.plot_kind.name()),
+            Err(e) => format!("plot failed: {e}"),
+        };
     }
 
-    /// Called regularly from the main loop: notice Python processes that
-    /// have finished, and report the ones that failed.
+    /// Called regularly from the main loop: show what Python reported.
     pub fn check_plots(&mut self) {
-        let mut i = 0;
-        while i < self.plots.len() {
-            match self.plots[i].child.try_wait() {
-                Ok(None) => i += 1, // still running (window open)
-                Ok(Some(exit)) => {
-                    let finished = self.plots.remove(i);
-                    if !exit.success() {
-                        let last_line = std::fs::read_to_string(&finished.log_path)
-                            .ok()
-                            .and_then(|log| log.lines().last().map(str::to_string))
-                            .unwrap_or_default();
-                        self.status = format!(
-                            "python failed: {last_line}  (full log: {})",
-                            finished.log_path.display()
-                        );
-                    }
-                }
-                Err(_) => {
-                    self.plots.remove(i);
-                }
-            }
+        if let Some(message) = self.plotter.poll() {
+            self.status = message;
         }
     }
 
@@ -215,6 +253,15 @@ impl App {
         ])
         .areas(frame.area());
 
+        if let Some(browser) = &mut self.browser {
+            frame.render_widget(Line::from(" tui_eda │ open file").bold(), header_area);
+            browser.draw(frame, table_area);
+            frame.render_widget(Line::from(format!(" {}", self.status)).italic(), status_area);
+            let keys = " ↑↓/jk move · Enter/l open · Backspace/h up a folder · g/G · Esc close";
+            frame.render_widget(Line::from(keys).dim(), footer_area);
+            return;
+        }
+
         // --- header: file, size, plot settings ---
         let file_name = self
             .path
@@ -235,7 +282,7 @@ impl App {
         // --- table: only build the rows and columns that are visible ---
         // Table area minus the border (2) and the column-name row (1).
         self.visible_rows = (table_area.height as usize).saturating_sub(3).max(1);
-        self.visible_cols = ((table_area.width.saturating_sub(2)) / (COL_WIDTH + 1)).max(1) as usize;
+        self.visible_cols = ((table_area.width.saturating_sub(2)) / (self.col_width + 1)).max(1) as usize;
         self.scroll_to_selection();
 
         let first_col = self.col_offset;
@@ -259,7 +306,7 @@ impl App {
             Row::new((first_col..last_col).map(|c| data::cell_text(&self.df, r, c)))
         });
 
-        let widths = vec![Constraint::Length(COL_WIDTH); last_col - first_col];
+        let widths = vec![Constraint::Length(self.col_width); last_col - first_col];
         let table = Table::new(rows, widths)
             .header(names)
             .block(Block::bordered())
@@ -275,7 +322,7 @@ impl App {
         // --- status + key help ---
         frame.render_widget(Line::from(format!(" {}", self.status)).italic(), status_area);
         let footer = Line::from(
-            " ↑↓←→/hjkl move · PgUp/PgDn · g/G · x X-col · y Y-col · t type · p plot · c clear · q quit",
+            " ↑↓←→/hjkl move · PgUp/PgDn · g/G · x X-col · y Y-col · t type · p plot · c clear · o open · q quit",
         )
         .dim();
         frame.render_widget(footer, footer_area);

@@ -18,3 +18,5 @@ plotter/.venv/
 
 # Real 3S-era logs: never publish
 data/Temperature*.csv
+
+PROGRESS.md 

@@ -1,4 +1,5 @@
 mod app;
+mod browser;
 mod data;
 mod plot;
 
@@ -10,16 +11,25 @@ use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use app::App;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Read the file path from the command line: `tui_eda data.csv`
-    let Some(path) = std::env::args().nth(1).map(PathBuf::from) else {
-        eprintln!("usage: tui_eda <file.csv>");
+    // 1. Command line: `tui_eda [file or folder] [Excel sheet]`
+    let mut args = std::env::args_os().skip(1);
+    let path = args.next().map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let sheet = args.next().map(|s| s.to_string_lossy().into_owned());
+    if path.as_os_str() == "-h" || path.as_os_str() == "--help" || args.next().is_some() {
+        eprintln!("usage: tui_eda [file.csv | file.xlsx | folder] [sheet name]");
         std::process::exit(2);
-    };
+    }
 
     // 2. Load the data *before* taking over the terminal,
-    //    so any error prints normally.
-    let df = data::load_csv(&path).map_err(|e| format!("could not load {}: {e}", path.display()))?;
-    let mut app = App::new(path, df);
+    //    so any error prints normally. A folder opens the file browser.
+    let mut app = App::new();
+    if path.is_dir() {
+        app.open_browser(&path);
+    } else {
+        let loaded = data::load(&path, sheet.as_deref())
+            .map_err(|e| format!("could not load {}: {e}", path.display()))?;
+        app.show(path, loaded);
+    }
 
     // 3. Take over the terminal, run the loop, and always give the terminal back.
     let mut terminal = ratatui::init();

@@ -1,6 +1,7 @@
 //! Handing plots over to Python.
 //!
-//! For each plot we write two files into a temp folder:
+//! Python only draws; everything is calculated in `drawing.rs`. For each plot
+//! we write two files into a temp folder:
 //!   plot_PID_N.arrow  the columns to plot (Arrow IPC / Feather v2, keeps column types)
 //!   plot_PID_N.json   the "plot request": what to draw from that data
 //!
@@ -18,43 +19,17 @@ use std::sync::mpsc::{self, Receiver};
 use polars::prelude::*;
 use serde_json::json;
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum PlotKind {
-    Line,
-    Scatter,
-    Bar,
-    Hist,
-}
+use crate::drawing::Drawing;
 
-impl PlotKind {
-    pub fn name(self) -> &'static str {
-        match self {
-            PlotKind::Line => "line",
-            PlotKind::Scatter => "scatter",
-            PlotKind::Bar => "bar",
-            PlotKind::Hist => "hist",
-        }
-    }
-
-    /// The next kind, for cycling with one key.
-    pub fn next(self) -> PlotKind {
-        match self {
-            PlotKind::Line => PlotKind::Scatter,
-            PlotKind::Scatter => PlotKind::Bar,
-            PlotKind::Bar => PlotKind::Hist,
-            PlotKind::Hist => PlotKind::Line,
-        }
-    }
-}
-
-/// What the user asked to plot.
+/// What to draw and which file it came from.
 pub struct PlotRequest<'a> {
-    pub kind: PlotKind,
-    /// X column; `None` means "use the row number".
-    pub x: Option<&'a str>,
-    pub y: Vec<&'a str>,
+    pub drawing: Drawing,
     pub source_file: &'a Path,
 }
+
+/// The plot script is also built into the program, for when the project
+/// folder has been moved or deleted.
+const BUILT_IN_SCRIPT: &str = include_str!("../plotter/plot.py");
 
 /// Which Python and which script to run. Both can be changed with
 /// environment variables, so the Rust code doesn't need to know where
@@ -88,9 +63,15 @@ struct Server {
 impl Server {
     fn start() -> Result<Server, String> {
         let (python, script) = python_command();
-        if !script.exists() {
+        let script = if script.exists() {
+            script
+        } else if std::env::var_os("TUI_EDA_PLOTTER").is_some() {
             return Err(format!("plot script not found: {}", script.display()));
-        }
+        } else {
+            let copy = temp_dir()?.join(format!("plot_{}.py", std::process::id()));
+            fs::write(&copy, BUILT_IN_SCRIPT).map_err(|e| format!("write plot script: {e}"))?;
+            copy
+        };
         // Errors must NOT go to our terminal (they would scribble over the
         // TUI), so they go to a log file.
         let log_path = temp_dir()?.join(format!("plotter_{}.log", std::process::id()));
@@ -135,13 +116,13 @@ pub struct Plotter {
 
 impl Plotter {
     /// Write the data + JSON request and tell Python. Returns the plot number.
-    pub fn send(&mut self, df: &DataFrame, req: &PlotRequest) -> Result<usize, String> {
+    pub fn send(&mut self, req: PlotRequest) -> Result<usize, String> {
         if self.server.as_mut().is_none_or(Server::has_exited) {
             self.waiting.clear();
             self.server = Some(Server::start()?);
         }
         let number = self.plots_sent + 1;
-        let spec_path = write_request(df, req, number)?;
+        let spec_path = write_request(req, number)?;
         let server = self.server.as_mut().expect("started above");
         if let Err(e) = writeln!(server.stdin, "{}", spec_path.display()) {
             return Err(format!("python stopped: {e} (log: {})", server.log_path.display()));
@@ -202,42 +183,33 @@ fn request_name(number: usize) -> String {
 }
 
 /// Write the data and the JSON request; returns the path of the JSON file.
-fn write_request(df: &DataFrame, req: &PlotRequest, number: usize) -> Result<PathBuf, String> {
+fn write_request(req: PlotRequest, number: usize) -> Result<PathBuf, String> {
     let base = temp_dir()?.join(request_name(number));
     let data_path = base.with_extension("arrow");
     let spec_path = base.with_extension("json");
+    let Drawing { kind, x, y, mut data, time_of_day, marks, color, calc } = req.drawing;
 
-    // 1. Keep only the columns the plot needs (X first, then the Ys).
-    let mut names: Vec<&str> = Vec::new();
-    if let Some(x) = req.x {
-        names.push(x);
-    }
-    for y in &req.y {
-        if !names.contains(y) {
-            names.push(y);
-        }
-    }
-    let mut subset = df.select(names).map_err(|e| format!("select columns: {e}"))?;
-
-    // 2. Write them as an Arrow IPC file.
     let mut file = File::create(&data_path).map_err(|e| format!("create data file: {e}"))?;
     IpcWriter::new(&mut file)
-        .finish(&mut subset)
+        .finish(&mut data)
         .map_err(|e| format!("write data file: {e}"))?;
 
-    // 3. Write the plot request.
     let title = req
         .source_file
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let spec = json!({
-        "version": 1,
+        "version": 2,
         "id": number,
         "data": data_path,
-        "kind": req.kind.name(),
-        "x": req.x,
-        "y": req.y,
+        "kind": kind.name(),
+        "x": x,
+        "y": y,
+        "time_of_day": time_of_day,
+        "marks": marks,
+        "color": color,
+        "calc": calc,
         "title": title,
         "source_file": req.source_file,
     });

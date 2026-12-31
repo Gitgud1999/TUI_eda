@@ -22,39 +22,63 @@ fn extension(path: &Path) -> String {
 
 pub fn is_supported(path: &Path) -> bool {
     let ext = extension(path);
-    ext == "csv" || EXCEL.contains(&ext.as_str())
+    ext == "csv" || EXCEL.contains(&ext.as_str()) || crate::session::is_session(path)
 }
 
-/// Load a CSV or Excel file. `sheet` picks an Excel sheet by name;
-/// without it the first sheet that has data is used.
-pub fn load(path: &Path, sheet: Option<&str>) -> Result<Loaded, String> {
-    let (mut df, note) = if EXCEL.contains(&extension(path).as_str()) {
-        load_excel(path, sheet)?
-    } else if sheet.is_some() {
+/// How to read a file.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Options {
+    /// Excel sheet by name; without it the first sheet that has data is used.
+    pub sheet: Option<String>,
+    /// Rows to skip above the column names.
+    pub skip: usize,
+}
+
+/// Load a CSV or Excel file.
+pub fn load(path: &Path, options: &Options) -> Result<Loaded, String> {
+    let (mut df, mut note) = if is_excel(path) {
+        load_excel(path, options)?
+    } else if options.sheet.is_some() {
         return Err("a sheet name only makes sense for Excel files".into());
     } else {
-        (load_csv(path).map_err(|e| e.to_string())?, None)
+        (load_csv(path, options.skip).map_err(|e| e.to_string())?, None)
     };
     parse_time_columns(&mut df).map_err(|e| e.to_string())?;
+    let added = add_day_columns(&mut df).map_err(|e| e.to_string())?;
+    if !added.is_empty() {
+        note = Some(format!("times run past midnight, so I added: {}", added.join(", ")));
+    }
     Ok(Loaded { df, note })
+}
+
+pub fn is_excel(path: &Path) -> bool {
+    EXCEL.contains(&extension(path).as_str())
+}
+
+/// The sheet names of an Excel file.
+pub fn sheets(path: &Path) -> Result<Vec<String>, String> {
+    Ok(open_workbook_auto(path).map_err(|e| e.to_string())?.sheet_names())
 }
 
 /// Read a CSV file into a Polars DataFrame.
 /// Polars detects the column types (numbers, text, ...) by itself.
-fn load_csv(path: &Path) -> PolarsResult<DataFrame> {
+fn load_csv(path: &Path, skip: usize) -> PolarsResult<DataFrame> {
     CsvReadOptions::default()
         .with_has_header(true)
+        .with_skip_rows(skip)
+        // Look at many rows, in case the first decimal number comes late.
+        .with_infer_schema_length(Some(10_000))
         .try_into_reader_with_file_path(Some(path.to_path_buf()))?
         .finish()
 }
 
 // ---------------------------------------------------------------- Excel
 
-fn load_excel(path: &Path, sheet: Option<&str>) -> Result<(DataFrame, Option<String>), String> {
+fn load_excel(path: &Path, options: &Options) -> Result<(DataFrame, Option<String>), String> {
     let mut book = open_workbook_auto(path).map_err(|e| e.to_string())?;
     let names = book.sheet_names();
 
-    let (name, range) = if let Some(wanted) = sheet {
+    let (name, range) = if let Some(wanted) = options.sheet.as_deref() {
         if !names.iter().any(|n| n == wanted) {
             return Err(format!("no sheet '{wanted}'; sheets are: {}", names.join(", ")));
         }
@@ -74,7 +98,7 @@ fn load_excel(path: &Path, sheet: Option<&str>) -> Result<(DataFrame, Option<Str
     };
 
     // The first row that has anything in it holds the column names.
-    let mut rows = range.rows();
+    let mut rows = range.rows().skip(options.skip);
     let header = rows.next().ok_or_else(|| format!("sheet '{name}' is empty"))?;
     let rows: Vec<&[Data]> = rows.collect();
 
@@ -100,7 +124,7 @@ fn load_excel(path: &Path, sheet: Option<&str>) -> Result<(DataFrame, Option<Str
     let df = DataFrame::new(rows.len(), columns).map_err(|e| e.to_string())?;
 
     let note = (names.len() > 1).then(|| {
-        format!("sheet '{name}' of {} · to pick another: tui_eda <file> <sheet>", names.len())
+        format!("sheet '{name}' of {} · to pick another, type  :sheet", names.len())
     });
     Ok((df, note))
 }
@@ -277,8 +301,110 @@ fn parse_times(text: &StringChunked) -> Option<Series> {
     None
 }
 
+/// A clock time that jumps back by more than this means a new day started.
+const HALF_DAY: i64 = 12 * 3_600 * 1_000_000_000;
+
+/// A time without a date can't say which day it belongs to. If a log runs
+/// past midnight, add a `<name>_day` column (1, 2, ...) next to it. It is
+/// made here, while the rows are still in their original order, so it stays
+/// right after sorting and filtering. Returns the names of the new columns.
+fn add_day_columns(df: &mut DataFrame) -> PolarsResult<Vec<String>> {
+    let mut found = Vec::new();
+    for (i, column) in df.columns().iter().enumerate() {
+        if column.dtype() != &DataType::Time {
+            continue;
+        }
+        let times = column.as_materialized_series().cast(&DataType::Int64)?;
+        if let Some(days) = count_days(times.i64()?.iter()) {
+            let name = format!("{}_day", column.name());
+            let days: Int64Chunked = days.into_iter().collect();
+            found.push((i, name.clone(), days.with_name(name.into()).into_series()));
+        }
+    }
+    let mut added = Vec::new();
+    for (i, name, days) in found {
+        if df.get_column_index(&name).is_none() {
+            df.insert_column(i + 1 + added.len(), days.into())?;
+            added.push(name);
+        }
+    }
+    Ok(added)
+}
+
+/// `None` if there is only one day, or if the times also go back by small
+/// steps: then the rows simply aren't in time order.
+fn count_days(times: impl Iterator<Item = Option<i64>>) -> Option<Vec<Option<i64>>> {
+    let (mut day, mut before) = (1, None);
+    let mut days = Vec::new();
+    for time in times {
+        if let (Some(now), Some(before)) = (time, before)
+            && now < before
+        {
+            if before - now < HALF_DAY {
+                return None;
+            }
+            day += 1;
+        }
+        before = time.or(before);
+        days.push(time.map(|_| day));
+    }
+    (day > 1).then_some(days)
+}
+
+/// Which number comes first in 03/04/2024.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Order {
+    DayFirst,
+    MonthFirst,
+}
+
+/// Read text as dates or times even if some values don't fit; those become
+/// missing. Uses the format that fits the most values. `order` settles
+/// dates that can be read both ways. The second result is how many were lost.
+pub fn parse_most(text: &StringChunked, order: Option<Order>) -> Result<(Series, usize), String> {
+    let filled = text.len() - text.null_count();
+    let mut formats: Vec<(&str, Kind)> = Vec::new();
+    formats.extend(TIME_FORMATS.map(|f| (f, Kind::Time)));
+    formats.extend(DATE_FORMATS.map(|f| (f, Kind::Date)));
+    formats.extend(DATETIME_FORMATS.map(|f| (f, Kind::Datetime)));
+    let twins = DATE_TWINS.map(|t| (t, Kind::Date)).into_iter().chain(DATETIME_TWINS.map(|t| (t, Kind::Datetime)));
+    for ((day, month), kind) in twins {
+        if order != Some(Order::MonthFirst) {
+            formats.push((day, kind));
+        }
+        if order != Some(Order::DayFirst) {
+            formats.push((month, kind));
+        }
+    }
+    let mut results: Vec<(usize, &str, Series)> = formats
+        .into_iter()
+        .filter_map(|(f, kind)| parse_loose(text, f, kind).map(|s| (s.len() - s.null_count(), f, s)))
+        .collect();
+    results.sort_by_key(|r| std::cmp::Reverse(r.0));
+    let mut results = results.into_iter();
+    match results.next() {
+        Some((hits, format, series)) if hits > 0 => {
+            if let Some((same, other, _)) = results.next()
+                && same == hits
+                && (format.starts_with("%d") || format.starts_with("%m"))
+                && (other.starts_with("%d") || other.starts_with("%m"))
+            {
+                return Err("day and month can't be told apart; use  type date dayfirst  or  type date monthfirst".into());
+            }
+            Ok((series, filled - hits))
+        }
+        _ => Err("no value looks like a date or time".into()),
+    }
+}
+
 /// Parse with one format; only succeeds if every non-missing value fits.
 fn parse_as(text: &StringChunked, fmt: &str, kind: Kind) -> Option<Series> {
+    let series = parse_loose(text, fmt, kind)?;
+    (series.null_count() == text.null_count()).then_some(series)
+}
+
+/// Parse with one format; values that don't fit become missing.
+fn parse_loose(text: &StringChunked, fmt: &str, kind: Kind) -> Option<Series> {
     let series = match kind {
         Kind::Time => text.as_time(Some(fmt), true).ok()?.into_series(),
         Kind::Date => text.as_date(Some(fmt), true).ok()?.into_series(),
@@ -289,11 +415,8 @@ fn parse_as(text: &StringChunked, fmt: &str, kind: Kind) -> Option<Series> {
                 .into_series()
         }
     };
-    if series.null_count() != text.null_count() {
-        return None;
-    }
     // "%Y" also accepts "24", which would become the year 24. Refuse that.
-    if !matches!(kind, Kind::Time) {
+    if !matches!(kind, Kind::Time) && series.null_count() < series.len() {
         const YEAR_1000: i32 = -354_285; // days from 1970
         let days = series.cast(&DataType::Date).ok()?.to_physical_repr().into_owned();
         if days.i32().ok()?.min()? < YEAR_1000 {
@@ -307,14 +430,61 @@ fn parse_as(text: &StringChunked, fmt: &str, kind: Kind) -> Option<Series> {
 pub fn cell_text(df: &DataFrame, row: usize, col: usize) -> String {
     match df.columns()[col].get(row) {
         Ok(AnyValue::Null) => String::from("·"),
+        // Calculated numbers can have 17 digits; nobody can read those.
+        Ok(AnyValue::Float64(v)) => short_number(v),
         Ok(value) => value.str_value().into_owned(),
         Err(_) => String::new(),
     }
 }
 
+/// A number with only as many digits as are useful.
+pub fn short_number(v: f64) -> String {
+    let full = v.to_string();
+    if full.len() <= 10 || !v.is_finite() {
+        return full;
+    }
+    let size = v.abs();
+    if size != 0.0 && !(1e-3..1e12).contains(&size) {
+        return format!("{v:.4e}");
+    }
+    let digits = if size >= 1000.0 { 2 } else if size >= 1.0 { 4 } else { 6 };
+    let text = format!("{v:.digits$}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn midnight_starts_a_new_day() {
+        let h = |x: f64| Some((x * 3.6e12) as i64);
+        let days = count_days([h(22.0), None, h(23.9), h(0.1), h(5.0), h(23.0), h(1.0)].into_iter()).unwrap();
+        assert_eq!(days, [Some(1), None, Some(1), Some(2), Some(2), Some(2), Some(3)]);
+        assert!(count_days([h(1.0), h(2.0)].into_iter()).is_none());
+        // Not in time order: don't invent days.
+        assert!(count_days([h(23.0), h(1.0), h(5.0), h(4.0)].into_iter()).is_none());
+    }
+
+    #[test]
+    fn mostly_good_dates_can_be_forced() {
+        let text = |v: &[&str]| StringChunked::from_slice("t".into(), v);
+        let (s, lost) = parse_most(&text(&["01:00:03", "broken", "02:00:00"]), None).unwrap();
+        assert_eq!((s.dtype(), lost), (&DataType::Time, 1));
+        assert!(parse_most(&text(&["03/04/2024"]), None).is_err());
+        let (s, _) = parse_most(&text(&["03/04/2024"]), Some(Order::DayFirst)).unwrap();
+        assert_eq!(s.get(0).unwrap().str_value(), "2024-04-03");
+        assert!(parse_most(&text(&["a", "b"]), None).is_err());
+    }
+
+    #[test]
+    fn long_numbers_are_shortened() {
+        assert_eq!(short_number(25.0), "25");
+        assert_eq!(short_number(1253.7), "1253.7");
+        assert_eq!(short_number(1.0 / 3.0), "0.333333");
+        assert_eq!(short_number(1234.567891234), "1234.57");
+        assert_eq!(short_number(0.0000123456789), "1.2346e-5");
+    }
 
     fn parsed(values: &[&str]) -> Option<(DataType, String)> {
         let text = StringChunked::from_slice("t".into(), values);

@@ -1,7 +1,14 @@
 mod app;
 mod browser;
 mod data;
+mod drawing;
+mod maths;
+mod ops;
+mod outliers;
 mod plot;
+mod report;
+mod session;
+mod table;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -16,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = args.next().map_or_else(|| PathBuf::from("."), PathBuf::from);
     let sheet = args.next().map(|s| s.to_string_lossy().into_owned());
     if path.as_os_str() == "-h" || path.as_os_str() == "--help" || args.next().is_some() {
-        eprintln!("usage: tui_eda [file.csv | file.xlsx | folder] [sheet name]");
+        eprintln!("usage: tui_eda [file.csv | file.xlsx | session.eda.json | folder] [sheet name]");
         std::process::exit(2);
     }
 
@@ -26,9 +33,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if path.is_dir() {
         app.open_browser(&path);
     } else {
-        let loaded = data::load(&path, sheet.as_deref())
+        app.open(&path, data::Options { sheet, skip: 0 })
             .map_err(|e| format!("could not load {}: {e}", path.display()))?;
-        app.show(path, loaded);
     }
 
     // 3. Take over the terminal, run the loop, and always give the terminal back.

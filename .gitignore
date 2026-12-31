@@ -18,5 +18,9 @@ plotter/.venv/
 
 # Local data files: not published
 data/Temperature*.csv
+data/nab/
+data/secom/
+data/air+quality/
+data/*.zip
 
 PROGRESS.md 
